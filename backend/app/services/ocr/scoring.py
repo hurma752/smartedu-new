@@ -1,21 +1,21 @@
-# app/services/ocr/scoring.py
+
 """
 Composite Quality Scoring & Relevance Guard Module for SmartEdu OCR.
 
 Calculates page quality score (0-100):
-- 35% VLM vs TrOCR text agreement (RapidFuzz token similarity)
-- 25% Lexical validity (English dictionary word ratio + assignment vocab boost)
-- 20% Line coverage (transcribed lines / detected line bands)
-- 20% TrOCR beam confidence score
+- 35% VLM vs TrOCR text agreement
+- 25% Lexical validity
+- 20% Line coverage
+- 20% TrOCR beam confidence
 
-Includes relevance guard (MiniLM embedding cosine similarity vs assignment brief)
-and env-configurable gating thresholds.
+Includes assignment vocabulary support and relevance guard.
 """
 
 import os
 import re
 import logging
 from difflib import SequenceMatcher
+
 import numpy as np
 
 try:
@@ -24,14 +24,29 @@ try:
 except ImportError:
     HAS_RAPIDFUZZ = False
 
+
 logger = logging.getLogger("smartedu.ocr.scoring")
 
-# Gating Thresholds (Env configurable)
-OCR_HANDWRITTEN_GATE_OK = float(os.getenv("OCR_HANDWRITTEN_GATE_OK", "75.0"))
-OCR_HANDWRITTEN_GATE_REVIEW = float(os.getenv("OCR_HANDWRITTEN_GATE_REVIEW", "50.0"))
-OCR_PRINT_GATE_OK = float(os.getenv("OCR_PRINT_GATE_OK", "80.0"))
-OCR_PRINT_GATE_REVIEW = float(os.getenv("OCR_PRINT_GATE_REVIEW", "60.0"))
 
+# Gating Thresholds
+OCR_HANDWRITTEN_GATE_OK = float(
+    os.getenv("OCR_HANDWRITTEN_GATE_OK", "75.0")
+)
+
+OCR_HANDWRITTEN_GATE_REVIEW = float(
+    os.getenv("OCR_HANDWRITTEN_GATE_REVIEW", "50.0")
+)
+
+OCR_PRINT_GATE_OK = float(
+    os.getenv("OCR_PRINT_GATE_OK", "80.0")
+)
+
+OCR_PRINT_GATE_REVIEW = float(
+    os.getenv("OCR_PRINT_GATE_REVIEW", "60.0")
+)
+
+
+# Built-in English and academic vocabulary
 COMMON_ENGLISH_WORDS = {
     # Core grammar & syntax
     "the", "be", "to", "of", "and", "a", "in", "that", "have", "i", "it", "for",
@@ -52,6 +67,7 @@ COMMON_ENGLISH_WORDS = {
     "correctly", "value", "function", "input", "output", "page", "image", "line",
     "file", "code", "computer", "science", "business", "project", "problem", "write",
     "something", "this", "that", "those", "these", "where", "which", "while", "during",
+
     # Academic & Research
     "abstract", "accurate", "acknowledge", "acquire", "adapt", "adequate", "adjacent",
     "adjust", "administration", "advocate", "aggregate", "allocate", "alternative",
@@ -124,6 +140,7 @@ COMMON_ENGLISH_WORDS = {
     "undergo", "underlie", "undertake", "uniform", "unify", "unique", "utilize", "valid",
     "vary", "vehicle", "version", "via", "violate", "virtual", "visible", "vision",
     "visual", "volume", "voluntary", "welfare", "whereas", "whereby", "widespread",
+
     # STEM & Computer Science
     "algorithm", "array", "binary", "boolean", "byte", "cache", "class", "compiler",
     "database", "debug", "decimal", "element", "equation", "execute", "expression",
@@ -136,22 +153,109 @@ COMMON_ENGLISH_WORDS = {
 }
 
 
+# Extended English lexicon
+OCR_LEXICON_SIZE = int(
+    os.getenv("OCR_LEXICON_SIZE", "50000")
+)
+
+_BASE_LEXICON = None
+
+
+def _base_lexicon() -> set:
+    """
+    Built-in word list plus frequent English words from wordfreq.
+    """
+
+    global _BASE_LEXICON
+
+    if _BASE_LEXICON is None:
+
+        words = set(COMMON_ENGLISH_WORDS)
+
+        if OCR_LEXICON_SIZE > 0:
+
+            try:
+                from wordfreq import top_n_list
+
+                words |= {
+                    w.lower()
+                    for w in top_n_list("en", OCR_LEXICON_SIZE)
+                    if w.isalpha()
+                }
+
+            except Exception as exc:
+
+                logger.info(
+                    "wordfreq unavailable (%s); using built-in word list only.",
+                    exc
+                )
+
+        _BASE_LEXICON = words
+
+    return _BASE_LEXICON
+
+
+def build_vocab(*texts) -> set:
+    """
+    Builds domain vocabulary from assignment title,
+    description and rubric wording.
+    """
+
+    vocab = set()
+
+    for t in texts:
+
+        if t:
+
+            vocab |= {
+                w.lower()
+                for w in re.findall(r"\b[a-zA-Z]{2,}\b", t)
+            }
+
+    return vocab
+
+
 def _is_valid_token(tok: str, valid_set: set) -> bool:
-    """Checks token validity directly or via common morphological suffix stripping."""
+    """
+    Checks token validity directly or via common morphological suffix stripping.
+    """
+
     if tok in valid_set:
         return True
+
     if len(tok) < 3:
-        return tok in {"a", "i", "an", "at", "by", "do", "go", "he", "if", "in", "is", "it", "me", "my", "no", "of", "on", "or", "so", "to", "up", "us", "we"}
-    for suffix in ("ing", "tion", "tions", "sion", "sions", "ment", "ments", "ness", "able", "ible", "ous", "ive", "ity", "ties", "ies", "ed", "es", "ly", "al", "ic", "er", "est", "s"):
+
+        return tok in {
+            "a", "i", "an", "at", "by", "do", "go", "he",
+            "if", "in", "is", "it", "me", "my", "no", "of",
+            "on", "or", "so", "to", "up", "us", "we"
+        }
+
+    for suffix in (
+        "ing", "tion", "tions", "sion", "sions",
+        "ment", "ments", "ness", "able", "ible",
+        "ous", "ive", "ity", "ties", "ies",
+        "ed", "es", "ly", "al", "ic", "er", "est", "s"
+    ):
+
         if tok.endswith(suffix) and len(tok) - len(suffix) >= 3:
+
             stem = tok[:-len(suffix)]
+
             if stem in valid_set or (stem + "e") in valid_set:
                 return True
+
     return False
 
 
-def calculate_agreement_score(text_a: str, text_b: str) -> float:
-    """Calculates similarity percentage (0-100) between two engine transcriptions."""
+def calculate_agreement_score(
+    text_a: str,
+    text_b: str
+) -> float:
+    """
+    Calculates similarity percentage between two engine transcriptions.
+    """
+
     if not text_a or not text_b:
         return 0.0
 
@@ -164,35 +268,75 @@ def calculate_agreement_score(text_a: str, text_b: str) -> float:
     return SequenceMatcher(None, a, b).ratio() * 100.0
 
 
-def calculate_lexical_validity(text: str, assignment_vocab: set = None) -> float:
-    """Calculates share of tokens (0-100%) that are recognized English or assignment vocabulary."""
+def calculate_lexical_validity(
+    text: str,
+    assignment_vocab: set = None
+) -> float:
+    """
+    Calculates share of recognized English or assignment vocabulary tokens.
+    """
+
     if not text or not text.strip():
         return 0.0
 
-    tokens = [w.lower() for w in re.findall(r"\b[a-zA-Z]{2,}\b", text)]
+    tokens = [
+        w.lower()
+        for w in re.findall(r"\b[a-zA-Z]{2,}\b", text)
+    ]
+
     if not tokens:
         return 0.0
 
-    valid_set = set(COMMON_ENGLISH_WORDS)
+    valid_set = _base_lexicon()
+
     if assignment_vocab:
-        valid_set = valid_set.union({v.lower() for v in assignment_vocab})
 
-    valid_count = sum(1 for t in tokens if _is_valid_token(t, valid_set))
-    return (valid_count / float(len(tokens))) * 100.0
+        valid_set = valid_set | {
+            v.lower()
+            for v in assignment_vocab
+        }
+
+    valid_count = sum(
+        1 for t in tokens
+        if _is_valid_token(t, valid_set)
+    )
+
+    return (
+        valid_count / float(len(tokens))
+    ) * 100.0
 
 
-def check_relevance_guard(ocr_text: str, assignment_brief: str) -> tuple[float, bool]:
+def check_relevance_guard(
+    ocr_text: str,
+    assignment_brief: str
+) -> tuple[float, bool]:
     """
-    Computes MiniLM cosine similarity between extracted OCR text and the assignment brief.
-    Returns (similarity_score_0_to_1, is_flagged).
+    Computes MiniLM cosine similarity between extracted OCR text
+    and the assignment brief.
+
+    Returns similarity score and relevance flag.
     """
-    if not ocr_text or not ocr_text.strip() or not assignment_brief or not assignment_brief.strip():
+
+    if (
+        not ocr_text
+        or not ocr_text.strip()
+        or not assignment_brief
+        or not assignment_brief.strip()
+    ):
+
         return 1.0, False
 
     try:
+
         from app.rag.embeddings import get_single_embedding
-        vec_ocr = np.array(get_single_embedding(ocr_text[:1000]))
-        vec_brief = np.array(get_single_embedding(assignment_brief[:1000]))
+
+        vec_ocr = np.array(
+            get_single_embedding(ocr_text[:1000])
+        )
+
+        vec_brief = np.array(
+            get_single_embedding(assignment_brief[:1000])
+        )
 
         norm_ocr = np.linalg.norm(vec_ocr)
         norm_brief = np.linalg.norm(vec_brief)
@@ -200,11 +344,22 @@ def check_relevance_guard(ocr_text: str, assignment_brief: str) -> tuple[float, 
         if norm_ocr == 0 or norm_brief == 0:
             return 1.0, False
 
-        sim = float(np.dot(vec_ocr, vec_brief) / (norm_ocr * norm_brief))
-        is_flagged = sim < 0.20  # Flag if cosine similarity is below 0.20
+        sim = float(
+            np.dot(vec_ocr, vec_brief)
+            / (norm_ocr * norm_brief)
+        )
+
+        is_flagged = sim < 0.20
+
         return sim, is_flagged
+
     except Exception as exc:
-        logger.debug("Relevance guard evaluation error: %s", exc)
+
+        logger.debug(
+            "Relevance guard evaluation error: %s",
+            exc
+        )
+
         return 1.0, False
 
 
@@ -213,88 +368,142 @@ def evaluate_handwritten_quality(
     trocr_text: str,
     trocr_conf: float,
     line_crops_count: int,
-    assignment_context: str = None
+    assignment_context: str = None,
+    vocab_text: str = None,
 ) -> dict:
     """
-    Evaluates handwritten page quality score (0-100) and returns classification.
-
-    Returns:
-    {
-        "composite_score": float,
-        "agreement": float,
-        "lexical_validity": float,
-        "line_coverage": float,
-        "trocr_conf": float,
-        "status_code": "ocr_ok" | "ocr_needs_review" | "ocr_low_confidence",
-        "primary_text": str,
-        "relevance_score": float,
-        "relevance_flagged": bool
-    }
+    Evaluates handwritten page quality score (0-100).
     """
+
     vlm_clean = vlm_text.strip() if vlm_text else ""
     trocr_clean = trocr_text.strip() if trocr_text else ""
 
-    # Choose primary text (VLM preferred if present, else TrOCR)
-    primary_text = vlm_clean if vlm_clean else trocr_clean
+    # Choose primary text
+    primary_text = (
+        vlm_clean if vlm_clean else trocr_clean
+    )
 
-    vocab = set(re.findall(r"\b[a-zA-Z]{3,}\b", assignment_context.lower())) if assignment_context else set()
+    # Assignment-specific vocabulary
+    vocab = build_vocab(
+        assignment_context,
+        vocab_text
+    )
 
     lexical = max(
         calculate_lexical_validity(vlm_clean, vocab),
         calculate_lexical_validity(trocr_clean, vocab)
     )
 
-    lines_count = len([l for l in primary_text.split("\n") if l.strip()])
-    coverage = (lines_count / float(max(1, line_crops_count))) * 100.0 if line_crops_count > 0 else 50.0
-    coverage = min(100.0, max(0.0, coverage))
+    lines_count = len([
+        line
+        for line in primary_text.split("\n")
+        if line.strip()
+    ])
+
+    coverage = (
+        lines_count / float(max(1, line_crops_count))
+    ) * 100.0 if line_crops_count > 0 else 50.0
+
+    coverage = min(
+        100.0,
+        max(0.0, coverage)
+    )
 
     has_vlm = bool(vlm_clean)
     has_trocr = bool(trocr_clean)
 
     if has_vlm and has_trocr:
-        agreement = calculate_agreement_score(vlm_clean, trocr_clean)
-        score = (
-            0.35 * agreement +
-            0.25 * lexical +
-            0.20 * coverage +
-            0.20 * trocr_conf
+
+        agreement = calculate_agreement_score(
+            vlm_clean,
+            trocr_clean
         )
-        if len(vlm_clean.split()) >= 30 and lexical >= 45.0:
+
+        score = (
+            0.35 * agreement
+            + 0.25 * lexical
+            + 0.20 * coverage
+            + 0.20 * trocr_conf
+        )
+
+        if (
+            len(vlm_clean.split()) >= 30
+            and lexical >= 45.0
+        ):
+
             score = max(score, 80.0)
+
     elif has_trocr:
+
         agreement = 0.0
+
         score = (
-            0.40 * lexical +
-            0.30 * coverage +
-            0.30 * trocr_conf
+            0.40 * lexical
+            + 0.30 * coverage
+            + 0.30 * trocr_conf
         )
+
     elif has_vlm:
+
         agreement = 0.0
-        cov_val = coverage if line_crops_count > 0 else 90.0
-        score = (
-            0.60 * lexical +
-            0.40 * cov_val
+
+        cov_val = (
+            coverage
+            if line_crops_count > 0
+            else 90.0
         )
-        if len(vlm_clean.split()) >= 20 and lexical >= 40.0:
+
+        score = (
+            0.60 * lexical
+            + 0.40 * cov_val
+        )
+
+        if (
+            len(vlm_clean.split()) >= 20
+            and lexical >= 40.0
+        ):
+
             score = max(score, 82.0)
+
     else:
+
         agreement = 0.0
         score = 0.0
 
-    score = min(100.0, max(0.0, round(score, 1)))
+    score = min(
+        100.0,
+        max(0.0, round(score, 1))
+    )
 
-    rel_score, rel_flagged = 1.0, False
+    # Relevance guard
+    rel_score = 1.0
+    rel_flagged = False
+
     if assignment_context and primary_text:
-        rel_score, rel_flagged = check_relevance_guard(primary_text, assignment_context)
-        if rel_flagged and score >= OCR_HANDWRITTEN_GATE_OK:
-            # Downgrade to needs review if relevance similarity is suspiciously low
+
+        rel_score, rel_flagged = check_relevance_guard(
+            primary_text,
+            assignment_context
+        )
+
+        if (
+            rel_flagged
+            and score >= OCR_HANDWRITTEN_GATE_OK
+        ):
+
             score = OCR_HANDWRITTEN_GATE_REVIEW
 
+    # Classification
     if score >= OCR_HANDWRITTEN_GATE_OK:
+
         status_code = "ocr_ok"
+
     elif score >= OCR_HANDWRITTEN_GATE_REVIEW:
+
         status_code = "ocr_needs_review"
+
     else:
+
         status_code = "ocr_low_confidence"
 
     return {
@@ -310,16 +519,35 @@ def evaluate_handwritten_quality(
     }
 
 
-def evaluate_print_quality(text: str, confidence: float) -> dict:
-    """Evaluates printed scan quality score (0-100) and returns classification."""
-    lexical = calculate_lexical_validity(text)
-    score = round(0.60 * confidence + 0.40 * lexical, 1)
+def evaluate_print_quality(
+    text: str,
+    confidence: float,
+    vocab_text: str = None
+) -> dict:
+    """
+    Evaluates printed scan quality score (0-100).
+    """
+
+    lexical = calculate_lexical_validity(
+        text,
+        build_vocab(vocab_text) or None
+    )
+
+    score = round(
+        0.60 * confidence + 0.40 * lexical,
+        1
+    )
 
     if score >= OCR_PRINT_GATE_OK:
+
         status_code = "ocr_ok"
+
     elif score >= OCR_PRINT_GATE_REVIEW:
+
         status_code = "ocr_needs_review"
+
     else:
+
         status_code = "ocr_escalate_handwritten"
 
     return {

@@ -21,6 +21,8 @@ logger = logging.getLogger("smartedu.ocr.trocr")
 TROCR_MODEL_NAME = os.getenv("TROCR_MODEL", "microsoft/trocr-large-handwritten")
 TROCR_FALLBACK_MODEL = "microsoft/trocr-base-handwritten"
 TROCR_LINE_MIN_CONF = float(os.getenv("TROCR_LINE_MIN_CONF", "10.0"))
+TROCR_NUM_BEAMS = max(1, int(os.getenv("TROCR_NUM_BEAMS", "2")))
+TROCR_DEVICE = os.getenv("TROCR_DEVICE", "cpu").lower()
 
 
 class TrOCREngine:
@@ -28,6 +30,7 @@ class TrOCREngine:
     _processor = None
     _model = None
     _loaded_model_name = None
+    _device = "cpu"
 
     def __new__(cls):
         if cls._instance is None:
@@ -47,8 +50,10 @@ class TrOCREngine:
                 self._processor = TrOCRProcessor.from_pretrained(model_name)
                 self._model = VisionEncoderDecoderModel.from_pretrained(model_name)
                 self._model.eval()
+                self._device = "cpu"
+                self._model.to(self._device)
+                logger.info("TrOCR running on device: %s", self._device)
                 self._loaded_model_name = model_name
-                logger.info("TrOCR model '%s' loaded successfully.", model_name)
                 break
             except Exception as exc:
                 logger.warning("Failed to load TrOCR model '%s': %s", model_name, exc)
@@ -73,19 +78,19 @@ class TrOCREngine:
 
         try:
             rgb = crop_image.convert("RGB")
-            pixel_values = self._processor(images=rgb, return_tensors="pt").pixel_values
-
+            pixel_values = self._processor(images=rgb, return_tensors="pt").pixel_values.to(self._device)
+            
             with torch.no_grad():
                 out = self._model.generate(
                     pixel_values,
-                    num_beams=4,
+                    num_beams=TROCR_NUM_BEAMS,
                     max_new_tokens=128,
                     early_stopping=True,
                     output_scores=True,
                     return_dict_in_generate=True,
                 )
 
-            sequences = out.sequences
+            sequences = out.sequences.cpu()
             raw_text = self._processor.batch_decode(sequences, skip_special_tokens=True)[0].strip()
 
             # Calculate length-normalized confidence from beam sequences_scores

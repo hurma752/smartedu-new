@@ -137,4 +137,5 @@ xxhash==3.7.0
 yarl==1.24.2
 zstandard==0.25.0
 rapidfuzz>=3.0.0
+wordfreq>=3.0.0
 jiwer>=4.0.0

@@ -164,6 +164,16 @@ def _save_evaluation(db, submission, criteria_scores, total, feedback, raw_outpu
             raw_model_output=raw_output,
         ))
 
+def _build_vocab_text(assignment) -> str:
+    """Assignment title + brief + rubric wording, used only as OCR scoring vocabulary."""
+    parts = [getattr(assignment, "title", "") or "", getattr(assignment, "description", "") or ""]
+    try:
+        rubric = getattr(assignment, "rubric", None)
+        for c in (rubric.criteria if rubric else []):
+            parts += [c.label or "", c.description or ""]
+    except Exception:
+        pass  # vocabulary is a bonus; never block grading
+    return " ".join(parts)
 
 def evaluate_submission_task(submission_id: int, file_path: str, db_session_factory):
     db: Session = db_session_factory()
@@ -181,7 +191,9 @@ def evaluate_submission_task(submission_id: int, file_path: str, db_session_fact
         if submission.extracted_text and submission.extracted_text.strip():
             cleaned_text = submission.extracted_text
         else:
-            extraction = extract_text_from_pdf(file_path)
+            extraction = extract_text_from_pdf(
+            file_path, vocab_text=_build_vocab_text(submission.assignment)
+            )
 
             if not extraction["text"].strip():
                 submission.status = "failed"
